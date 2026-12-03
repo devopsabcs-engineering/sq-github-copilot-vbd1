@@ -1,0 +1,277 @@
+# Point de contrôle I2 : pipeline Validate -> Plan -> Apply approuvé -> Verify.
+# Copilot propose le YAML ; des contrôles déterministes et une personne autorisée décident.
+# L'approbation, l'interdiction d'auto-approbation et le délai de 60 min sont configurés sur l'environnement, hors YAML.
+# Contrat de fédération (OIDC Azure DevOps) et noms de variables : à valider en répétition (G4/G11).
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - terraform/*
+      - pipelines/*
+
+pool:
+  vmImage: ubuntu-24.04
+
+variables:
+  - template: variables/binome.yml
+  - name: terraformVersion
+    value: '1.17.3'
+  # Dernière version publiée sur PyPI le 2026-12-03 ; à figer en répétition (G11).
+  - name: checkovVersion
+    value: '3.4.14'
+  - name: workingDirectory
+    value: '$(Build.SourcesDirectory)/terraform'
+  - name: planArtifactName
+    value: 'plan-$(binome)'
+  - name: maxPlanAgeSeconds
+    value: '3600'
+
+stages:
+  - stage: Validate
+    displayName: 'Valider (sans identifiant Azure)'
+    jobs:
+      - job: validate
+        displayName: 'fmt, validate, Checkov'
+        steps:
+          - checkout: self
+
+          - template: templates/installer-terraform.yml
+            parameters:
+              terraformVersion: '${{ variables.terraformVersion }}'
+
+          - bash: |
+              set -euo pipefail
+              terraform fmt -check -recursive
+              terraform init -backend=false -input=false -lockfile=readonly
+              terraform validate
+            workingDirectory: '$(workingDirectory)'
+            displayName: 'terraform fmt, init sans backend, validate'
+
+          - bash: |
+              set -euo pipefail
+              python3 -m pip install --user --quiet "checkov==$(checkovVersion)"
+              "${HOME}/.local/bin/checkov" --directory terraform --framework terraform --config-file .checkov.yaml
+            workingDirectory: '$(Build.SourcesDirectory)'
+            displayName: 'Checkov (analyse statique du HCL)'
+
+  - stage: Plan
+    displayName: 'Planifier'
+    dependsOn: Validate
+    condition: succeeded()
+    jobs:
+      - job: plan
+        displayName: 'Plan sauvegardé, rendu privé et manifeste'
+        steps:
+          - checkout: self
+
+          - template: templates/installer-terraform.yml
+            parameters:
+              terraformVersion: '${{ variables.terraformVersion }}'
+
+          - task: AzureCLI@2
+            displayName: 'terraform plan -out=tfplan'
+            inputs:
+              azureSubscription: '$(serviceConnectionPlan)'
+              scriptType: bash
+              scriptLocation: inlineScript
+              addSpnToEnvironment: true
+              workingDirectory: '$(workingDirectory)'
+              inlineScript: |
+                set -euo pipefail
+                export ARM_CLIENT_ID="${servicePrincipalId}"
+                export ARM_TENANT_ID="${tenantId}"
+                export ARM_SUBSCRIPTION_ID="$(az account show --query id --output tsv)"
+                export ARM_USE_OIDC=true
+                export ARM_USE_AZUREAD=true
+                export ARM_ADO_PIPELINE_SERVICE_CONNECTION_ID='$(serviceConnectionPlanId)'
+
+                terraform init -input=false -lockfile=readonly \
+                  -backend-config="resource_group_name=$(backendResourceGroup)" \
+                  -backend-config="storage_account_name=$(backendStorageAccount)" \
+                  -backend-config="container_name=$(backendContainer)" \
+                  -backend-config="key=$(backendKey)" \
+                  -backend-config="use_azuread_auth=true" \
+                  -backend-config="use_oidc=true"
+
+                terraform plan -input=false -lock-timeout=5m -out=tfplan \
+                  -var="resource_group_name=$(resourceGroupName)" \
+                  -var="binome=$(binome)" \
+                  -var="location=$(location)"
+
+                terraform show -no-color tfplan > plan-revue.txt
+
+                staging="$(Build.ArtifactStagingDirectory)/plan"
+                mkdir -p "${staging}"
+                cp tfplan plan-revue.txt .terraform.lock.hcl "${staging}/"
+
+                python3 - "${staging}" <<'PY'
+                import hashlib, json, pathlib, subprocess, sys, time
+                staging = pathlib.Path(sys.argv[1])
+                def sha256(path):
+                    return hashlib.sha256(path.read_bytes()).hexdigest()
+                version = json.loads(subprocess.check_output(["terraform", "version", "-json"]))["terraform_version"]
+                manifest = {
+                    "commit": "$(Build.SourceVersion)",
+                    "run_id": "$(Build.BuildId)",
+                    "binome": "$(binome)",
+                    "backend_key": "$(backendKey)",
+                    "terraform_version": version,
+                    "plan_sha256": sha256(staging / "tfplan"),
+                    "lock_sha256": sha256(staging / ".terraform.lock.hcl"),
+                    "created_at_epoch": int(time.time()),
+                    "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                }
+                (staging / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+                PY
+            env:
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+
+          - publish: '$(Build.ArtifactStagingDirectory)/plan'
+            artifact: '$(planArtifactName)'
+            displayName: 'Publier le plan (artefact restreint du projet privé)'
+
+  - stage: Apply
+    displayName: 'Appliquer le plan approuvé'
+    dependsOn: Plan
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), ne(variables['Build.Reason'], 'PullRequest'))
+    jobs:
+      - deployment: apply
+        displayName: 'Appliquer exactement le plan revu'
+        environment: '${{ variables.environmentName }}'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - download: current
+                  artifact: '$(planArtifactName)'
+                  displayName: 'Télécharger le plan de cette exécution'
+
+                - template: templates/installer-terraform.yml
+                  parameters:
+                    terraformVersion: '${{ variables.terraformVersion }}'
+
+                - task: AzureCLI@2
+                  displayName: 'Contrôler empreinte et âge, puis terraform apply tfplan'
+                  inputs:
+                    azureSubscription: '$(serviceConnectionApply)'
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    addSpnToEnvironment: true
+                    workingDirectory: '$(workingDirectory)'
+                    inlineScript: |
+                      set -euo pipefail
+                      artifact="$(Pipeline.Workspace)/$(planArtifactName)"
+
+                      python3 - "${artifact}" "$(Build.SourceVersion)" "$(maxPlanAgeSeconds)" <<'PY'
+                      import hashlib, json, pathlib, sys, time
+                      artifact = pathlib.Path(sys.argv[1])
+                      commit, max_age = sys.argv[2], int(sys.argv[3])
+                      manifest = json.loads((artifact / "manifest.json").read_text(encoding="utf-8"))
+                      def sha256(path):
+                          return hashlib.sha256(path.read_bytes()).hexdigest()
+                      errors = []
+                      if manifest["commit"] != commit:
+                          errors.append("commit du plan différent du commit de l'exécution")
+                      if sha256(artifact / "tfplan") != manifest["plan_sha256"]:
+                          errors.append("empreinte du plan différente du manifeste")
+                      if sha256(pathlib.Path(".terraform.lock.hcl")) != manifest["lock_sha256"]:
+                          errors.append("verrou des fournisseurs différent de celui du plan")
+                      age = int(time.time()) - int(manifest["created_at_epoch"])
+                      if age > max_age:
+                          errors.append(f"plan expiré ({age} s > {max_age} s) : nouveau plan et nouvelle approbation requis")
+                      if errors:
+                          for error in errors:
+                              print(f"##vso[task.logissue type=error]{error}")
+                          sys.exit(1)
+                      print(f"Plan conforme au manifeste, âge {age} s.")
+                      PY
+
+                      cp "${artifact}/tfplan" ./tfplan
+
+                      export ARM_CLIENT_ID="${servicePrincipalId}"
+                      export ARM_TENANT_ID="${tenantId}"
+                      export ARM_SUBSCRIPTION_ID="$(az account show --query id --output tsv)"
+                      export ARM_USE_OIDC=true
+                      export ARM_USE_AZUREAD=true
+                      export ARM_ADO_PIPELINE_SERVICE_CONNECTION_ID='$(serviceConnectionApplyId)'
+
+                      terraform init -input=false -lockfile=readonly \
+                        -backend-config="resource_group_name=$(backendResourceGroup)" \
+                        -backend-config="storage_account_name=$(backendStorageAccount)" \
+                        -backend-config="container_name=$(backendContainer)" \
+                        -backend-config="key=$(backendKey)" \
+                        -backend-config="use_azuread_auth=true" \
+                        -backend-config="use_oidc=true"
+
+                      terraform apply -input=false -lock-timeout=5m tfplan
+                  env:
+                    SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+
+  - stage: Verify
+    displayName: 'Vérifier'
+    dependsOn: Apply
+    condition: succeeded()
+    jobs:
+      - job: verify
+        displayName: 'Propriétés ARM et plan sans changement'
+        steps:
+          - checkout: self
+
+          - template: templates/installer-terraform.yml
+            parameters:
+              terraformVersion: '${{ variables.terraformVersion }}'
+
+          - task: AzureCLI@2
+            displayName: 'az resource show et terraform plan -detailed-exitcode'
+            inputs:
+              azureSubscription: '$(serviceConnectionPlan)'
+              scriptType: bash
+              scriptLocation: inlineScript
+              addSpnToEnvironment: true
+              workingDirectory: '$(workingDirectory)'
+              inlineScript: |
+                set -euo pipefail
+                export ARM_CLIENT_ID="${servicePrincipalId}"
+                export ARM_TENANT_ID="${tenantId}"
+                export ARM_SUBSCRIPTION_ID="$(az account show --query id --output tsv)"
+                export ARM_USE_OIDC=true
+                export ARM_USE_AZUREAD=true
+                export ARM_ADO_PIPELINE_SERVICE_CONNECTION_ID='$(serviceConnectionPlanId)'
+
+                terraform init -input=false -lockfile=readonly \
+                  -backend-config="resource_group_name=$(backendResourceGroup)" \
+                  -backend-config="storage_account_name=$(backendStorageAccount)" \
+                  -backend-config="container_name=$(backendContainer)" \
+                  -backend-config="key=$(backendKey)" \
+                  -backend-config="use_azuread_auth=true" \
+                  -backend-config="use_oidc=true"
+
+                storage_id="$(terraform output -raw storage_account_id)"
+                key_vault_id="$(terraform output -raw key_vault_id)"
+
+                az resource show --ids "${storage_id}" \
+                  --query "{nom:name, hns:properties.isHnsEnabled, clesPartagees:properties.allowSharedKeyAccess, accesPublic:properties.publicNetworkAccess, sku:sku.name}" \
+                  --output table
+                az resource show --ids "${key_vault_id}" \
+                  --query "{nom:name, sku:properties.sku.name, purgeProtection:properties.enablePurgeProtection, retention:properties.softDeleteRetentionInDays, accesPublic:properties.publicNetworkAccess}" \
+                  --output table
+                az monitor diagnostic-settings list --resource "${key_vault_id}" --query "[].name" --output tsv
+
+                set +e
+                terraform plan -input=false -lock-timeout=5m -detailed-exitcode \
+                  -var="resource_group_name=$(resourceGroupName)" \
+                  -var="binome=$(binome)" \
+                  -var="location=$(location)" > /dev/null
+                exit_code=$?
+                set -e
+                case "${exit_code}" in
+                  0) echo "Plan sans changement : état conforme." ;;
+                  2) echo "##vso[task.logissue type=error]Dérive détectée : le plan propose des changements."; exit 1 ;;
+                  *) echo "##vso[task.logissue type=error]Erreur pendant le plan de vérification."; exit 1 ;;
+                esac
+            env:
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)

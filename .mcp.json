@@ -1,0 +1,27 @@
+{
+  "mcpServers": {
+    "terraform": {
+      "type": "stdio",
+      "command": "${env:TERRAFORM_MCP_SERVER_PATH}",
+      "args": [
+        "stdio",
+        "--tools",
+        "search_modules,get_module_details"
+      ],
+      "env": {
+        "ENABLE_TF_OPERATIONS": "false"
+      }
+    },
+    "azureMcp": {
+      "type": "stdio",
+      "command": "${env:AZURE_MCP_SERVER_PATH}",
+      "args": [
+        "server",
+        "start",
+        "--namespace",
+        "azureterraformbestpractices",
+        "--read-only"
+      ]
+    }
+  }
+}

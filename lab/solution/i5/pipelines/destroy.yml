@@ -1,0 +1,174 @@
+# Point de contrôle I5 : destruction approuvée du socle du binôme, jamais du backend d'état.
+# Déclenchement manuel seulement ; l'approbation est configurée sur l'environnement, hors YAML.
+# À valider en répétition (G4/G11).
+trigger: none
+
+pool:
+  vmImage: ubuntu-24.04
+
+variables:
+  - template: variables/binome.yml
+  - name: terraformVersion
+    value: '1.17.3'
+  - name: workingDirectory
+    value: '$(Build.SourcesDirectory)/terraform'
+  - name: destroyArtifactName
+    value: 'destroy-$(binome)'
+  - name: maxPlanAgeSeconds
+    value: '3600'
+
+stages:
+  - stage: PlanDestroy
+    displayName: 'Planifier la destruction'
+    jobs:
+      - job: plan_destroy
+        displayName: 'Plan -destroy sauvegardé et inventaire'
+        steps:
+          - checkout: self
+
+          - template: templates/installer-terraform.yml
+            parameters:
+              terraformVersion: '${{ variables.terraformVersion }}'
+
+          - task: AzureCLI@2
+            displayName: 'terraform plan -destroy -out=tfdestroy'
+            inputs:
+              azureSubscription: '$(serviceConnectionPlan)'
+              scriptType: bash
+              scriptLocation: inlineScript
+              addSpnToEnvironment: true
+              workingDirectory: '$(workingDirectory)'
+              inlineScript: |
+                set -euo pipefail
+                export ARM_CLIENT_ID="${servicePrincipalId}"
+                export ARM_TENANT_ID="${tenantId}"
+                export ARM_SUBSCRIPTION_ID="$(az account show --query id --output tsv)"
+                export ARM_USE_OIDC=true
+                export ARM_USE_AZUREAD=true
+                export ARM_ADO_PIPELINE_SERVICE_CONNECTION_ID='$(serviceConnectionPlanId)'
+
+                terraform init -input=false -lockfile=readonly \
+                  -backend-config="resource_group_name=$(backendResourceGroup)" \
+                  -backend-config="storage_account_name=$(backendStorageAccount)" \
+                  -backend-config="container_name=$(backendContainer)" \
+                  -backend-config="key=$(backendKey)" \
+                  -backend-config="use_azuread_auth=true" \
+                  -backend-config="use_oidc=true"
+
+                staging="$(Build.ArtifactStagingDirectory)/destroy"
+                mkdir -p "${staging}"
+
+                terraform state list > "${staging}/inventaire-avant.txt"
+                terraform plan -destroy -input=false -lock-timeout=5m -out=tfdestroy \
+                  -var="resource_group_name=$(resourceGroupName)" \
+                  -var="binome=$(binome)" \
+                  -var="location=$(location)"
+                terraform show -no-color tfdestroy > "${staging}/plan-destruction-revue.txt"
+                cp tfdestroy .terraform.lock.hcl "${staging}/"
+
+                python3 - "${staging}" <<'PY'
+                import hashlib, json, pathlib, sys, time
+                staging = pathlib.Path(sys.argv[1])
+                def sha256(path):
+                    return hashlib.sha256(path.read_bytes()).hexdigest()
+                manifest = {
+                    "commit": "$(Build.SourceVersion)",
+                    "run_id": "$(Build.BuildId)",
+                    "binome": "$(binome)",
+                    "plan_sha256": sha256(staging / "tfdestroy"),
+                    "lock_sha256": sha256(staging / ".terraform.lock.hcl"),
+                    "created_at_epoch": int(time.time()),
+                }
+                (staging / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+                PY
+            env:
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+
+          - publish: '$(Build.ArtifactStagingDirectory)/destroy'
+            artifact: '$(destroyArtifactName)'
+            displayName: 'Publier le plan de destruction'
+
+  - stage: ApplyDestroy
+    displayName: 'Détruire après approbation'
+    dependsOn: PlanDestroy
+    condition: succeeded()
+    jobs:
+      - deployment: apply_destroy
+        displayName: 'Appliquer exactement le plan de destruction revu'
+        environment: '${{ variables.environmentName }}'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - download: current
+                  artifact: '$(destroyArtifactName)'
+                  displayName: 'Télécharger le plan de destruction de cette exécution'
+
+                - template: templates/installer-terraform.yml
+                  parameters:
+                    terraformVersion: '${{ variables.terraformVersion }}'
+
+                - task: AzureCLI@2
+                  displayName: 'Contrôler, appliquer, inventorier'
+                  inputs:
+                    azureSubscription: '$(serviceConnectionApply)'
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    addSpnToEnvironment: true
+                    workingDirectory: '$(workingDirectory)'
+                    inlineScript: |
+                      set -euo pipefail
+                      artifact="$(Pipeline.Workspace)/$(destroyArtifactName)"
+
+                      python3 - "${artifact}" "$(Build.SourceVersion)" "$(maxPlanAgeSeconds)" <<'PY'
+                      import hashlib, json, pathlib, sys, time
+                      artifact = pathlib.Path(sys.argv[1])
+                      commit, max_age = sys.argv[2], int(sys.argv[3])
+                      manifest = json.loads((artifact / "manifest.json").read_text(encoding="utf-8"))
+                      def sha256(path):
+                          return hashlib.sha256(path.read_bytes()).hexdigest()
+                      errors = []
+                      if manifest["commit"] != commit:
+                          errors.append("commit du plan différent du commit de l'exécution")
+                      if sha256(artifact / "tfdestroy") != manifest["plan_sha256"]:
+                          errors.append("empreinte du plan de destruction différente du manifeste")
+                      if sha256(pathlib.Path(".terraform.lock.hcl")) != manifest["lock_sha256"]:
+                          errors.append("verrou des fournisseurs différent de celui du plan")
+                      age = int(time.time()) - int(manifest["created_at_epoch"])
+                      if age > max_age:
+                          errors.append(f"plan expiré ({age} s > {max_age} s)")
+                      if errors:
+                          for error in errors:
+                              print(f"##vso[task.logissue type=error]{error}")
+                          sys.exit(1)
+                      PY
+
+                      cp "${artifact}/tfdestroy" ./tfdestroy
+
+                      export ARM_CLIENT_ID="${servicePrincipalId}"
+                      export ARM_TENANT_ID="${tenantId}"
+                      export ARM_SUBSCRIPTION_ID="$(az account show --query id --output tsv)"
+                      export ARM_USE_OIDC=true
+                      export ARM_USE_AZUREAD=true
+                      export ARM_ADO_PIPELINE_SERVICE_CONNECTION_ID='$(serviceConnectionApplyId)'
+
+                      terraform init -input=false -lockfile=readonly \
+                        -backend-config="resource_group_name=$(backendResourceGroup)" \
+                        -backend-config="storage_account_name=$(backendStorageAccount)" \
+                        -backend-config="container_name=$(backendContainer)" \
+                        -backend-config="key=$(backendKey)" \
+                        -backend-config="use_azuread_auth=true" \
+                        -backend-config="use_oidc=true"
+
+                      terraform apply -input=false -lock-timeout=5m tfdestroy
+
+                      echo "Ressources restantes dans l'état (attendu : aucune) :"
+                      terraform state list
+                      echo "Ressources restantes dans le groupe du binôme :"
+                      az resource list --resource-group '$(resourceGroupName)' --query "[].{nom:name, type:type}" --output table
+                      echo "Coffres en suppression réversible (purge par l'organisateur, Nettoyer.ps1) :"
+                      az keyvault list-deleted --resource-type vault --query "[?contains(name, '$(binome)')].{nom:name, purgeLe:properties.scheduledPurgeDate}" --output table
+                  env:
+                    SYSTEM_ACCESSTOKEN: $(System.AccessToken)

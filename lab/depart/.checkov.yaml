@@ -1,0 +1,9 @@
+framework:
+  - terraform
+compact: true
+quiet: false
+# Exclusion unique et justifiée : CKV_TF_1 exige une source de module par empreinte de commit git.
+# Les modules AVM viennent du registre Terraform, épinglés par version exacte (skill avm-terraform) ;
+# le verrou .terraform.lock.hcl fige les fournisseurs. Aucune autre règle n'est exclue.
+skip-check:
+  - CKV_TF_1

@@ -1,0 +1,7 @@
+# Fins de ligne LF pour tous les fichiers texte, quel que soit le poste.
+* text=auto eol=lf
+
+# Fichiers binaires : aucune conversion.
+*.pptx binary
+*.png binary
+*.pyc binary

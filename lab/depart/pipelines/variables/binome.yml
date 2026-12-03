@@ -1,0 +1,28 @@
+# Variables du binôme, connues à la compilation du pipeline.
+# Fichier réécrit par scripts/organisateur/Initialiser-Depots.ps1 dans chaque dépôt de binôme.
+# Noms seulement : aucun secret, aucun jeton, aucune clé.
+variables:
+  - name: binome
+    value: 'b00'
+  - name: location
+    value: 'canadacentral'
+  - name: resourceGroupName
+    value: 'rg-atelier1-b00'
+  - name: serviceConnectionPlan
+    value: 'sc-atelier1-b00-plan'
+  - name: serviceConnectionPlanId
+    value: '00000000-0000-0000-0000-000000000000'
+  - name: serviceConnectionApply
+    value: 'sc-atelier1-b00-apply'
+  - name: serviceConnectionApplyId
+    value: '00000000-0000-0000-0000-000000000000'
+  - name: environmentName
+    value: 'env-atelier1-b00'
+  - name: backendResourceGroup
+    value: 'rg-atelier1-etat'
+  - name: backendStorageAccount
+    value: 'a-remplacer-par-le-script'
+  - name: backendContainer
+    value: 'tfstate-b00'
+  - name: backendKey
+    value: 'socle.tfstate'

@@ -1,2 +1,24 @@
-assets/
+/assets/
 .copilot-tracking/
+
+# Dépendances Node du générateur de deck
+node_modules/
+
+# Site construit
+site/
+
+# Terraform : jamais d'état, de plan ni de cache local
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan*
+crash.log
+
+# Python
+.venv/
+__pycache__/
+
+# Fichiers locaux et liste de termes interdits fournie hors dépôt
+*.local.*
+termes-interdits.txt

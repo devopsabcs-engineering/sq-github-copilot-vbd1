@@ -1,0 +1,48 @@
+# Pipeline minimal du code de départ : validation seulement, sans identifiant Azure.
+# Il permet d'enregistrer le pipeline et la politique de branche ; il est remplacé par la version générée en I2.
+trigger:
+  branches:
+    include:
+      - main
+
+pool:
+  vmImage: ubuntu-24.04
+
+variables:
+  - name: terraformVersion
+    value: '1.17.3'
+  - name: workingDirectory
+    value: '$(Build.SourcesDirectory)/terraform'
+
+stages:
+  - stage: Validate
+    displayName: 'Valider'
+    jobs:
+      - job: validate
+        displayName: 'fmt et validate'
+        steps:
+          - checkout: self
+
+          - bash: |
+              set -euo pipefail
+              version='$(terraformVersion)'
+              archive="terraform_${version}_linux_amd64.zip"
+              sums="terraform_${version}_SHA256SUMS"
+              base="https://releases.hashicorp.com/terraform/${version}"
+              installdir="$(Agent.ToolsDirectory)/terraform/${version}"
+              mkdir -p "${installdir}"
+              cd "$(Agent.TempDirectory)"
+              curl --fail --silent --show-error --location --output "${archive}" "${base}/${archive}"
+              curl --fail --silent --show-error --location --output "${sums}" "${base}/${sums}"
+              grep " ${archive}\$" "${sums}" | sha256sum --check --strict --status
+              unzip -o -q "${archive}" -d "${installdir}"
+              echo "##vso[task.prependpath]${installdir}"
+            displayName: 'Installer Terraform (SHA256SUMS vérifié)'
+
+          - bash: |
+              set -euo pipefail
+              terraform fmt -check -recursive
+              terraform init -backend=false -input=false -lockfile=readonly
+              terraform validate
+            workingDirectory: '$(workingDirectory)'
+            displayName: 'terraform fmt, init sans backend, validate'

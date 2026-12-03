@@ -1,0 +1,41 @@
+# Installation vérifiée de Terraform : l'image ubuntu-24.04 hébergée ne fournit pas Terraform.
+# Téléchargement depuis releases.hashicorp.com, contrôle SHA256SUMS, échec explicite si l'empreinte diffère.
+# La vérification de la signature GPG de SHA256SUMS reste à ajouter : à valider en répétition (G11).
+parameters:
+  - name: terraformVersion
+    type: string
+    default: '1.17.3'
+
+steps:
+  - bash: |
+      set -euo pipefail
+      version='${{ parameters.terraformVersion }}'
+      archive="terraform_${version}_linux_amd64.zip"
+      sums="terraform_${version}_SHA256SUMS"
+      base="https://releases.hashicorp.com/terraform/${version}"
+      workdir="$(Agent.TempDirectory)/terraform-${version}"
+      installdir="$(Agent.ToolsDirectory)/terraform/${version}"
+
+      mkdir -p "${workdir}" "${installdir}"
+      cd "${workdir}"
+      curl --fail --silent --show-error --location --output "${archive}" "${base}/${archive}"
+      curl --fail --silent --show-error --location --output "${sums}" "${base}/${sums}"
+
+      if ! grep " ${archive}\$" "${sums}" | sha256sum --check --strict --status; then
+        echo "##vso[task.logissue type=error]Empreinte SHA-256 de Terraform ${version} invalide."
+        exit 1
+      fi
+
+      unzip -o -q "${archive}" -d "${installdir}"
+      echo "##vso[task.prependpath]${installdir}"
+    displayName: 'Installer Terraform ${{ parameters.terraformVersion }} (SHA256SUMS vérifié)'
+
+  - bash: |
+      set -euo pipefail
+      installed="$(terraform version -json | python3 -c 'import json,sys; print(json.load(sys.stdin)["terraform_version"])')"
+      if [ "${installed}" != '${{ parameters.terraformVersion }}' ]; then
+        echo "##vso[task.logissue type=error]Version de Terraform inattendue : ${installed}."
+        exit 1
+      fi
+      echo "Terraform ${installed} installé."
+    displayName: 'Contrôler la version de Terraform'

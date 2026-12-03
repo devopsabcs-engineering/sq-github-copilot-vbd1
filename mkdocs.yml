@@ -1,0 +1,56 @@
+site_name: Atelier GitHub Copilot pour l'infrastructure Azure
+site_description: Générer l'IaC Terraform AVM et les pipelines Azure DevOps avec GitHub Copilot, sous contrôle humain
+docs_dir: docs/fr
+site_dir: site
+strict: true
+
+theme:
+  name: material
+  language: fr
+  features:
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+    - search.highlight
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.tasklist:
+      custom_checkbox: true
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+
+nav:
+  - Accueil: index.md
+  - Agenda: agenda.md
+  - Préparation: preflight.md
+  - Gouvernance: gouvernance.md
+  - Glossaire: glossaire.md
+  - Labs:
+      - Vue d'ensemble: labs/index.md
+      - "I1 : générer le socle": labs/01-generer-socle.md
+      - "I2 : générer le pipeline": labs/02-generer-pipeline.md
+      - "I3 : approuver et appliquer": labs/03-approuver-appliquer.md
+      - "I4 : revue par agent": labs/04-revue-agent.md
+      - "I5 : nettoyage": labs/05-nettoyage.md
+  - Démonstration Fabric et Azure ML: demo/fabric-azureml.md
+  - Cours:
+      - Storyboard du deck: cours/storyboard.md
+  - Animation:
+      - Notes d'animation: animation/notes.md
+      - Points go/no-go: animation/go-no-go.md
+      - Contingence: animation/contingence.md
+  - Évaluation:
+      - Quiz pré et post: evaluation/quiz.md
+      - Fiche « mon cas »: evaluation/mon-cas.md
+      - Suivi: evaluation/suivi.md
